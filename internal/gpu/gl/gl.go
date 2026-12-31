@@ -19,6 +19,7 @@ import (
 	"image"
 	"os"
 	"strings"
+	"time"
 	"unsafe"
 	"weak"
 
@@ -108,6 +109,7 @@ type texture struct {
 	w, h      int
 	gen, ver  uint64
 	lastFrame uint64
+	lastUsed  time.Time
 }
 
 // canvasTexture is the texture a canvas (scene.NewCanvas) is drawn into,
@@ -141,6 +143,8 @@ type Renderer struct {
 	empty        uint32 // a texture to bind where there is none
 	images       map[uint64]*texture
 	frame        uint64
+	frameTime    time.Time
+	progCache    *programDiskCache
 	// canvases are the textures canvases are drawn into, and canvasTex
 	// the names of those textures.
 	canvases  map[uint64]*canvasTexture
@@ -219,6 +223,9 @@ const (
 
 // noPartial draws every frame whole, for measurements that compare.
 var noPartial = os.Getenv("MYGO_PARTIAL") == "0"
+
+// glCheckEveryFrame enables synchronous glGetError checks on every GLES frame.
+var glCheckEveryFrame = os.Getenv("MYGO_GL_CHECK") == "1"
 
 // Invalidate tells that the framebuffer no longer holds the last frame
 // drawn, as when its buffers were made anew, at the same size too: the
@@ -303,6 +310,7 @@ func (r *Renderer) init() error {
 	r.maxSize = int(size)
 	r.dual = !r.es || hasExtension("GL_EXT_blend_func_extended")
 	r.software = softwareRenderer(rendererString())
+	initProgramCache(r)
 	header := "#version 330 core\n#define DUAL\n"
 	headerPlain := "#version 330 core\n"
 	if r.es {
@@ -314,23 +322,10 @@ func (r *Renderer) init() error {
 		header += "precision highp float;\nprecision highp int;\n"
 	}
 	r.header, r.headerPlain = header, headerPlain
-	vs, err := compile(glVertexShader, header+"#define VERTEX\n"+shaderSource)
+	var err error
+	r.program, err = linkProgramCached(r, header+"#define VERTEX\n"+shaderSource, header+"#define FRAGMENT\n"+shaderSource)
 	if err != nil {
 		return err
-	}
-	defer glDeleteShader(vs)
-	fs, err := compile(glFragmentShader, header+"#define FRAGMENT\n"+shaderSource)
-	if err != nil {
-		return err
-	}
-	defer glDeleteShader(fs)
-	r.program = glCreateProgram()
-	glAttachShader(r.program, vs)
-	glAttachShader(r.program, fs)
-	glLinkProgram(r.program)
-	var ok int32
-	if glGetProgramiv(r.program, glLinkStatus, &ok); ok == 0 {
-		return fmt.Errorf("gl: cannot link the shader: %s", programLog(r.program))
 	}
 	glUseProgram(r.program)
 	r.uSize = glGetUniformLocation(r.program, "uSize")
@@ -341,10 +336,10 @@ func (r *Renderer) init() error {
 	glUniform1i(glGetUniformLocation(r.program, "uStops"), stopsUnit)
 	glUniform1i(glGetUniformLocation(r.program, "uChroma"), chromaUnit)
 	glUseProgram(0)
-	if r.down, err = passLink(header, "DOWN"); err != nil {
+	if r.down, err = r.passLink(header, "DOWN"); err != nil {
 		return err
 	}
-	if r.blur, err = passLink(header, "BLUR"); err != nil {
+	if r.blur, err = r.passLink(header, "BLUR"); err != nil {
 		return err
 	}
 	glGenVertexArrays(1, &r.passVAO)
@@ -381,7 +376,7 @@ func (r *Renderer) effectProgram(e *scene.Effect) *effectProgram {
 		r.effects = map[*scene.Effect]*effectProgram{}
 	}
 	r.effects[e] = p
-	p.program, p.err = link(r.header+"#define VERTEX\n"+shaderSource, r.header+EffectSource(e.GLSL))
+	p.program, p.err = linkProgramCached(r, r.header+"#define VERTEX\n"+shaderSource, r.header+EffectSource(e.GLSL))
 	if p.err != nil {
 		p.err = fmt.Errorf("gl: the effect %s: %w", e.Name, p.err)
 		fmt.Fprintln(os.Stderr, p.err)
@@ -470,27 +465,12 @@ func link(vertex, fragment string) (uint32, error) {
 
 // passLink compiles and links the program of a pass computing backdrops,
 // the part of the shader defining name.
-func passLink(header, name string) (passProgram, error) {
-	vs, err := compile(glVertexShader, header+"#define PASS_VERTEX\n"+shaderSource)
+func (r *Renderer) passLink(header, name string) (passProgram, error) {
+	prog, err := linkProgramCached(r, header+"#define PASS_VERTEX\n"+shaderSource, header+"#define "+name+"\n"+shaderSource)
 	if err != nil {
 		return passProgram{}, err
 	}
-	defer glDeleteShader(vs)
-	fs, err := compile(glFragmentShader, header+"#define "+name+"\n"+shaderSource)
-	if err != nil {
-		return passProgram{}, err
-	}
-	defer glDeleteShader(fs)
-	p := passProgram{program: glCreateProgram()}
-	glAttachShader(p.program, vs)
-	glAttachShader(p.program, fs)
-	glLinkProgram(p.program)
-	var ok int32
-	if glGetProgramiv(p.program, glLinkStatus, &ok); ok == 0 {
-		err := fmt.Errorf("gl: cannot link the %s pass: %s", name, programLog(p.program))
-		glDeleteProgram(p.program)
-		return passProgram{}, err
-	}
+	p := passProgram{program: prog}
 	glUseProgram(p.program)
 	glUniform1i(glGetUniformLocation(p.program, "uSrc"), 0)
 	p.origin = glGetUniformLocation(p.program, "uOrigin")
@@ -648,6 +628,7 @@ func (r *Renderer) imageTexture(img *scene.Image) uintptr {
 		}
 	}
 	t.lastFrame = r.frame
+	t.lastUsed = r.frameTime
 	return uintptr(t.tex)
 }
 
@@ -681,6 +662,7 @@ func (r *Renderer) planesTexture(img *scene.Image, s *scene.Surface) uintptr {
 		t.ver = img.Version()
 	}
 	t.lastFrame = r.frame
+	t.lastUsed = r.frameTime
 	return uintptr(t.tex)
 }
 
@@ -709,6 +691,7 @@ func (r *Renderer) elementTexture(img *scene.Image, s *scene.Surface) uintptr {
 		t.ver = img.Version()
 	}
 	t.lastFrame = r.frame
+	t.lastUsed = r.frameTime
 	return uintptr(t.tex)
 }
 
@@ -739,14 +722,17 @@ func (r *Renderer) Render(s *scene.Scene) error {
 	if err := r.draw(s); err != nil {
 		return err
 	}
-	if e := glGetError(); e != glNoError {
-		return fmt.Errorf("gl: drawing failed (error %#x)", e)
+	if !r.es || glCheckEveryFrame || r.frame <= 3 || r.frame%60 == 0 {
+		if e := glGetError(); e != glNoError {
+			return fmt.Errorf("gl: drawing failed (error %#x)", e)
+		}
 	}
 	return nil
 }
 
 func (r *Renderer) draw(s *scene.Scene) error {
 	r.frame++
+	r.frameTime = time.Now()
 	r.used = 0
 	glActiveTexture(glTexture0)
 	if err := r.syncAtlas(&r.mask, s.MaskAtlas, glR8, glRed); err != nil {
@@ -764,6 +750,8 @@ func (r *Renderer) draw(s *scene.Scene) error {
 	}
 	if r.frame%120 == 0 {
 		r.sweep()
+	} else if r.frame%16 == 0 && len(r.canvases) > 24 {
+		r.sweepCanvases()
 	}
 	return nil
 }
@@ -866,7 +854,7 @@ func (r *Renderer) classProgramFor(cl uint32) *classProgram {
 	}
 	defs := classDefines(cl)
 	p := &classProgram{dual: dual}
-	prog, err := link(header+"#define CLASS_VERTEX\n"+defs+classSource, header+"#define CLASS_FRAGMENT\n"+defs+shaderSource+"\n"+classSource)
+	prog, err := linkProgramCached(r, header+"#define CLASS_VERTEX\n"+defs+classSource, header+"#define CLASS_FRAGMENT\n"+defs+shaderSource+"\n"+classSource)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gl: class %#x shader: %v\n", cl, err)
 		r.classes[cl] = p
@@ -894,7 +882,7 @@ func (r *Renderer) opaqueProgram() *classProgram {
 		return r.opaque
 	}
 	p := &classProgram{}
-	prog, err := link(r.headerPlain+"#define OPAQUE_VERTEX\n"+classSource, r.headerPlain+"#define OPAQUE_FRAGMENT\n"+classSource)
+	prog, err := linkProgramCached(r, r.headerPlain+"#define OPAQUE_VERTEX\n"+classSource, r.headerPlain+"#define OPAQUE_FRAGMENT\n"+classSource)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gl: opaque shader: %v\n", err)
 		r.opaque = p
@@ -919,7 +907,7 @@ func (r *Renderer) imageProgram(slot **classProgram, prefix string, withHelpers 
 		fs += shaderSource + "\n"
 	}
 	fs += classSource
-	prog, err := link(vs, fs)
+	prog, err := linkProgramCached(r, vs, fs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gl: %s shader: %v\n", strings.ToLower(prefix), err)
 		*slot = p
@@ -1739,8 +1727,16 @@ func (r *Renderer) FrameInfo() string {
 // those of canvases gone, or transient and not drawn this frame: render
 // calls it every 120 frames.
 func (r *Renderer) sweep() {
+	const (
+		sweepMinFrames = 600
+		sweepMaxAge    = 15 * time.Second
+		sweepSoftCap   = 128
+		sweepCapFrames = 240
+	)
+	overCap := len(r.images) > sweepSoftCap
 	for key, t := range r.images {
-		if r.frame-t.lastFrame > 240 {
+		age := r.frame - t.lastFrame
+		if (age > sweepMinFrames && r.frameTime.Sub(t.lastUsed) > sweepMaxAge) || (overCap && age > sweepCapFrames) {
 			glDeleteTextures(1, &t.tex)
 			if t.chroma != 0 {
 				glDeleteTextures(1, &t.chroma)
@@ -1748,6 +1744,10 @@ func (r *Renderer) sweep() {
 			delete(r.images, key)
 		}
 	}
+	r.sweepCanvases()
+}
+
+func (r *Renderer) sweepCanvases() {
 	for key, t := range r.canvases {
 		if c := t.canvas.Value(); c == nil || c.Transient && t.lastFrame != r.frame {
 			r.deleteCanvas(t)

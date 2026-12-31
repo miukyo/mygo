@@ -428,6 +428,9 @@ func hasContext() bool { return glGetString(glVersion) != 0 }
 // versionString describes the current context's version, for errors.
 func versionString() string { return goString(glGetString(glVersion)) }
 
+// vendorString names the current context's vendor.
+func vendorString() string { return goString(glGetString(0x1F00)) }
+
 // rendererString names the current context's renderer.
 func rendererString() string { return goString(glGetString(glRenderer)) }
 

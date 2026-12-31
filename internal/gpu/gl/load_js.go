@@ -107,6 +107,9 @@ func hasExtension(name string) bool {
 
 func versionString() string { return cur.v.Call("getParameter", glVersion).String() }
 
+// vendorString names the context's vendor.
+func vendorString() string { return cur.v.Call("getParameter", 0x1F00).String() }
+
 // rendererString names the context's renderer: as the browser names it
 // (Firefox, the GPU's, sanitized), or, where that is WebGL's own name
 // (Chrome and Safari), as the GPU's driver does, should the browser tell

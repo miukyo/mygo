@@ -76,7 +76,15 @@ var (
 	glCheckFramebufferState func(target uint32) uint32
 	glDeleteFramebuffers    func(n int32, fbs *uint32)
 	glBlitFramebuffer       func(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1 int32, mask, filter uint32)
+
+	// OpenGL ES 3.0 program binary caching (optional; loaded when present).
+	glProgramParameteri func(program, pname uint32, value int32)
+	glGetProgramBinary  func(program uint32, bufSize int32, length *int32, binaryFormat *uint32, binary unsafe.Pointer)
+	glProgramBinary     func(program, binaryFormat uint32, binary unsafe.Pointer, length int32)
 )
+
+// glVendor is GL_VENDOR, for glGetString.
+const glVendor = 0x1F00
 
 // glExtensions is GL_EXTENSIONS, for glGetString.
 const glExtensions = 0x1F03
@@ -161,6 +169,14 @@ func load() error {
 			errLoad = fmt.Errorf("gl: libGLESv3 lacks %s", strings.Join(missing, ", "))
 			return
 		}
+		opt := func(f any, name string) {
+			if sym, err := purego.Dlsym(lib, name); err == nil && sym != 0 {
+				purego.RegisterFunc(f, sym)
+			}
+		}
+		opt(&glProgramParameteri, "glProgramParameteri")
+		opt(&glGetProgramBinary, "glGetProgramBinary")
+		opt(&glProgramBinary, "glProgramBinary")
 		direct(lib)
 		if runtime.GOARCH == "arm" {
 			softFloatArgs(gl)
@@ -258,6 +274,21 @@ func direct(lib uintptr) {
 			purego.SyscallN(p, uintptr(target), uintptr(level), uintptr(x), uintptr(y), uintptr(w), uintptr(h), uintptr(format), uintptr(typ), uintptr(pix))
 		}
 	}
+	if p := addr("glProgramParameteri"); p != 0 {
+		glProgramParameteri = func(program, pname uint32, value int32) {
+			purego.SyscallN(p, uintptr(program), uintptr(pname), uintptr(value))
+		}
+	}
+	if p := addr("glGetProgramBinary"); p != 0 {
+		glGetProgramBinary = func(program uint32, bufSize int32, length *int32, binaryFormat *uint32, binary unsafe.Pointer) {
+			purego.SyscallN(p, uintptr(program), uintptr(bufSize), uintptr(unsafe.Pointer(length)), uintptr(unsafe.Pointer(binaryFormat)), uintptr(binary))
+		}
+	}
+	if p := addr("glProgramBinary"); p != 0 {
+		glProgramBinary = func(program, binaryFormat uint32, binary unsafe.Pointer, length int32) {
+			purego.SyscallN(p, uintptr(program), uintptr(binaryFormat), uintptr(binary), uintptr(length))
+		}
+	}
 }
 
 func currentContext() uintptr {
@@ -305,6 +336,9 @@ func hasContext() bool { return currentContext() != 0 }
 
 // versionString describes the current context's version, for errors.
 func versionString() string { return goString(glGetString(glVersion)) }
+
+// vendorString names the current context's vendor.
+func vendorString() string { return goString(glGetString(glVendor)) }
 
 // rendererString names the current context's renderer.
 func rendererString() string { return goString(glGetString(glRenderer)) }

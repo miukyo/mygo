@@ -54,6 +54,12 @@ type clusterHost interface {
 	pens(f *Font, text []rune, bounds []int, noKern bool) []float32
 }
 
+// batchPensHost is an optional clusterHost that measures multiple uncached
+// words for the same font and kerning mode in a single host round-trip.
+type batchPensHost interface {
+	pensBatch(f *Font, words [][]rune, bounds [][]int, noKern bool) [][]float32
+}
+
 // runHost is a clusterHost that lays a piece of a word out within the
 // word around it, in the direction of its run, as Android's TextView lays
 // out a span (Paint.getRunAdvance, Canvas.drawTextRun): letters that join
@@ -278,6 +284,11 @@ func (e *clusterEngine) shape(text []rune, style Style, spans []Span, width floa
 		bounds = append(bounds, g.Offset)
 	}
 	bounds = append(bounds, len(text))
+
+	// Pre-fetch uncached non-complex words in one batched host call per font.
+	if bh, ok := e.host.(batchPensHost); ok {
+		e.prefetchWords(bh, text, styles, fonts, fontAt, levels, breaks, bounds)
+	}
 
 	// The clusters of each piece of text between breaks, of one style and
 	// direction, measured as a word.
@@ -666,6 +677,104 @@ func (e *clusterEngine) decorate(r decoRange) []Stroke {
 		out = append(out, st)
 	})
 	return out
+}
+
+// prefetchWords gathers all uncached non-complex words across a paragraph and
+// measures each (font, noKern) group via bh.pensBatch in a single host call.
+func (e *clusterEngine) prefetchWords(
+	bh batchPensHost,
+	text []rune,
+	styles []Style,
+	fonts []*Font,
+	fontAt []uint8,
+	levels []bidi.Level,
+	breaks []int,
+	bounds []int,
+) {
+	type groupKey struct {
+		f      *Font
+		noKern bool
+	}
+	type batchGroup struct {
+		words  [][]rune
+		bounds [][]int
+		keys   []wordKey
+	}
+	var groups map[groupKey]*batchGroup
+	var seen map[wordKey]struct{}
+	b := 0
+	start := 0
+	for _, end := range breaks {
+		for start < end {
+			pe := start + 1
+			for pe < end && fontAt[pe] == fontAt[start] && levels[pe] == levels[start] {
+				pe++
+			}
+			for b < len(bounds)-1 && bounds[b] < start {
+				b++
+			}
+			ce := b
+			for ce < len(bounds)-1 && bounds[ce+1] <= pe {
+				ce++
+			}
+			if ce == b {
+				ce = b + 1
+			}
+			pe = bounds[ce]
+			st := styles[fontAt[start]]
+			f := fonts[fontAt[start]]
+			nk := noKern(st)
+			subBounds := bounds[b : ce+1]
+			for k := 0; k < len(subBounds)-1; {
+				j := k + 1
+				joins := complexScript(text[subBounds[k]])
+				for j < len(subBounds)-1 && complexScript(text[subBounds[j]]) == joins {
+					j++
+				}
+				if !joins {
+					ws, we := subBounds[k], subBounds[j]
+					wk := wordKey{f, string(text[ws:we]), nk}
+					if _, cached := e.words[wk]; !cached {
+						if seen == nil {
+							seen = map[wordKey]struct{}{}
+							groups = map[groupKey]*batchGroup{}
+						}
+						if _, dup := seen[wk]; !dup {
+							seen[wk] = struct{}{}
+							gk := groupKey{f, nk}
+							g := groups[gk]
+							if g == nil {
+								g = &batchGroup{}
+								groups[gk] = g
+							}
+							g.words = append(g.words, text[ws:we])
+							g.bounds = append(g.bounds, rebase(subBounds[k:j+1], ws))
+							g.keys = append(g.keys, wk)
+						}
+					}
+				}
+				k = j
+			}
+			b, start = ce, pe
+		}
+	}
+	for gk, g := range groups {
+		if len(g.words) < 2 {
+			continue
+		}
+		res := bh.pensBatch(gk.f, g.words, g.bounds, gk.noKern)
+		if len(res) != len(g.keys) {
+			continue
+		}
+		if len(e.words) > 1<<14 {
+			clear(e.words)
+		}
+		for i, pens := range res {
+			if pens != nil {
+				e.words[g.keys[i]] = pens
+			}
+		}
+	}
 }
 
 // rebase returns bounds less start.

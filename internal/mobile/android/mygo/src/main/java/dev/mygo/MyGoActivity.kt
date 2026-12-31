@@ -141,13 +141,19 @@ class MyGoActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // Running low (Android 13 and earlier), or in the background LRU list
-        // (Android 14+ stopped delivering TRIM_MEMORY_MODERATE and above,
-        // leaving TRIM_MEMORY_BACKGROUND as the background trim signal).
+        // Only tear down the EGL context, shaders, and shaped text caches on
+        // genuine critical memory pressure. Routine backgrounding delivers
+        // TRIM_MEMORY_UI_HIDDEN / TRIM_MEMORY_BACKGROUND even when plenty of
+        // RAM is free; keeping the parked GL context and glyph caches avoids
+        // multi-second rebuild freezes on wake.
         @Suppress("DEPRECATION")
-        val low = level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_BACKGROUND
-        if (low || level >= TRIM_MEMORY_UI_HIDDEN) Text.trim()
-        if (low) Go.send(Event.memoryWarning())
+        val critical = level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE
+        if (critical) {
+            Text.trim()
+            Go.send(Event.memoryWarning())
+        } else if (level >= TRIM_MEMORY_BACKGROUND) {
+            Text.trimScratch()
+        }
     }
 
     override fun onDestroy() {

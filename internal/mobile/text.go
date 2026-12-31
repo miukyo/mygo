@@ -124,6 +124,32 @@ func TextAdvances(family string, size float64, weight int, italic, noKern bool, 
 	return r.Advances
 }
 
+// TextAdvancesBatch returns the advance slices of all strings in texts in one
+// host call.
+func TextAdvancesBatch(family string, size float64, weight int, italic, noKern bool, texts []string, rtl bool) [][]float64 {
+	if len(texts) == 0 {
+		return nil
+	}
+	var r wire.TextAdvancesBatchReply
+	if !textCall(&wire.TextAdvancesBatch{Family: family, Size: size, Weight: weight, Italic: italic, NoKern: noKern, Texts: texts, RTL: rtl}, &r) {
+		return nil
+	}
+	counts := wire.Reader{Buf: r.Counts}
+	out := make([][]float64, len(texts))
+	off := 0
+	for i := range texts {
+		n := int(counts.Uvarint())
+		if counts.Err != nil || n < 0 || off+n > len(r.Advances) {
+			return nil
+		}
+		if n > 0 {
+			out[i] = r.Advances[off : off+n : off+n]
+			off += n
+		}
+	}
+	return out
+}
+
 // MeasureTextRun returns how wide text's UTF-16 units [start, end) are,
 // laid out within the whole of text, right to left if rtl.
 func MeasureTextRun(family string, size float64, weight int, italic, noKern bool, text string, start, end int, rtl bool) float64 {
@@ -139,6 +165,56 @@ func DrawText(family string, size float64, weight int, italic bool, text string,
 	var r wire.DrawTextReply
 	textCall(&wire.DrawText{Family: family, Size: size, Weight: weight, Italic: italic, Text: text, Scale: scale, DX: dx, Start: start, End: end, RTL: rtl}, &r)
 	return r
+}
+
+// DrawTextItem describes one glyph inside a DrawTextBatch call.
+type DrawTextItem struct {
+	Text  string
+	DX    float64
+	Start int
+	End   int
+	RTL   bool
+}
+
+// DrawTextBatch rasterizes items in one host call sharing font and scale.
+func DrawTextBatch(family string, size float64, weight int, italic bool, scale float64, items []DrawTextItem) []wire.DrawTextReply {
+	if len(items) == 0 {
+		return nil
+	}
+	var w wire.Writer
+	w.Uvarint(uint64(len(items)))
+	for _, it := range items {
+		w.String(it.Text)
+		w.Float(it.DX)
+		w.Int(it.Start)
+		w.Int(it.End)
+		w.Bool(it.RTL)
+	}
+	var r wire.DrawTextBatchReply
+	if !textCall(&wire.DrawTextBatch{Family: family, Size: size, Weight: weight, Italic: italic, Scale: scale, Items: w.Buf}, &r) {
+		return nil
+	}
+	rd := wire.Reader{Buf: r.Glyphs}
+	n := int(rd.Uvarint())
+	if rd.Err != nil || n != len(items) {
+		return nil
+	}
+	out := make([]wire.DrawTextReply, n)
+	for i := range n {
+		g := wire.DrawTextReply{
+			Left:   rd.Int(),
+			Top:    rd.Int(),
+			Width:  rd.Int(),
+			Height: rd.Int(),
+			Color:  rd.Bool(),
+			Pixels: rd.Bytes(),
+		}
+		if rd.Err != nil {
+			return nil
+		}
+		out[i] = g
+	}
+	return out
 }
 
 // earlyFonts are the fonts registered before the glue started Go with its

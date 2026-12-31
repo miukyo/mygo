@@ -89,12 +89,7 @@ func utf16Index(text []rune, i int) int {
 	return n
 }
 
-// pens lays the word out whole and sums the advances of its clusters'
-// UTF-16 units, as Minikin gives them: kerning between clusters goes to
-// the one before.
-func (e *paintEngine) pens(f *Font, text []rune, bounds []int, noKern bool) []float32 {
-	s := e.spec(f)
-	adv := mobile.TextAdvances(s.family, float64(s.size), s.weight, s.italic, noKern, string(text), false)
+func advancesToPens(text []rune, bounds []int, adv []float64) []float32 {
 	if len(adv) == 0 {
 		return nil
 	}
@@ -120,13 +115,40 @@ func (e *paintEngine) pens(f *Font, text []rune, bounds []int, noKern bool) []fl
 	return pens
 }
 
-func (e *paintEngine) glyph(f *Font, id uint32, scale, dx float32, _ Shade, _ bool) bitmap {
-	// The texts of the glyphs of f's time: the engine's may be newer.
+// pens lays the word out whole and sums the advances of its clusters'
+// UTF-16 units, as Minikin gives them: kerning between clusters goes to
+// the one before.
+func (e *paintEngine) pens(f *Font, text []rune, bounds []int, noKern bool) []float32 {
+	s := e.spec(f)
+	adv := mobile.TextAdvances(s.family, float64(s.size), s.weight, s.italic, noKern, string(text), false)
+	return advancesToPens(text, bounds, adv)
+}
+
+func (e *paintEngine) pensBatch(f *Font, words [][]rune, bounds [][]int, noKern bool) [][]float32 {
+	if len(words) == 0 {
+		return nil
+	}
+	s := e.spec(f)
+	texts := make([]string, len(words))
+	for i, w := range words {
+		texts[i] = string(w)
+	}
+	advs := mobile.TextAdvancesBatch(s.family, float64(s.size), s.weight, s.italic, noKern, texts, false)
+	if len(advs) != len(words) {
+		return nil
+	}
+	out := make([][]float32, len(words))
+	for i := range words {
+		out[i] = advancesToPens(words[i], bounds[i], advs[i])
+	}
+	return out
+}
+
+func glyphItemOf(f *Font, id uint32, dx float32) (paintSpec, mobile.DrawTextItem, bool) {
 	pf := f.data.(*paintFont)
 	if int(id) >= len(pf.glyphs.texts) || id == 0 {
-		return bitmap{}
+		return paintSpec{}, mobile.DrawTextItem{}, false
 	}
-	s := pf.spec
 	text := pf.glyphs.texts[id]
 	var start, end int
 	run := pf.glyphs.run(id)
@@ -134,11 +156,70 @@ func (e *paintEngine) glyph(f *Font, id uint32, scale, dx float32, _ Shade, _ bo
 		rs := []rune(text)
 		start, end = utf16Index(rs, run.start), utf16Index(rs, run.end)
 	}
-	r := mobile.DrawText(s.family, float64(s.size), s.weight, s.italic, text, float64(scale), float64(dx), start, end, run.rtl)
+	return pf.spec, mobile.DrawTextItem{Text: text, DX: float64(dx), Start: start, End: end, RTL: run.rtl}, true
+}
+
+func (e *paintEngine) glyph(f *Font, id uint32, scale, dx float32, _ Shade, _ bool) bitmap {
+	// The texts of the glyphs of f's time: the engine's may be newer.
+	s, it, ok := glyphItemOf(f, id, dx)
+	if !ok {
+		return bitmap{}
+	}
+	r := mobile.DrawText(s.family, float64(s.size), s.weight, s.italic, it.Text, float64(scale), it.DX, it.Start, it.End, it.RTL)
 	if r.Width <= 0 || r.Height <= 0 {
 		return bitmap{}
 	}
 	return bitmap{left: r.Left, top: r.Top, w: r.Width, h: r.Height, pix: r.Pixels, color: r.Color}
+}
+
+func (e *paintEngine) glyphBatch(reqs []glyphBatchReq) []bitmap {
+	if len(reqs) == 0 {
+		return nil
+	}
+	type batchKey struct {
+		spec  paintSpec
+		scale float32
+	}
+	type batchGroup struct {
+		indices []int
+		items   []mobile.DrawTextItem
+	}
+	out := make([]bitmap, len(reqs))
+	groups := make(map[batchKey]*batchGroup)
+	for i, req := range reqs {
+		spec, it, ok := glyphItemOf(req.font, req.id, req.dx)
+		if !ok {
+			continue
+		}
+		k := batchKey{spec: spec, scale: req.scale}
+		g := groups[k]
+		if g == nil {
+			g = &batchGroup{}
+			groups[k] = g
+		}
+		g.indices = append(g.indices, i)
+		g.items = append(g.items, it)
+	}
+	for k, g := range groups {
+		replies := mobile.DrawTextBatch(k.spec.family, float64(k.spec.size), k.spec.weight, k.spec.italic, float64(k.scale), g.items)
+		if len(replies) != len(g.indices) {
+			// Fallback so callers never lose glyphs if a host omits batch replies.
+			for j, idx := range g.indices {
+				it := g.items[j]
+				r := mobile.DrawText(k.spec.family, float64(k.spec.size), k.spec.weight, k.spec.italic, it.Text, float64(k.scale), it.DX, it.Start, it.End, it.RTL)
+				if r.Width > 0 && r.Height > 0 {
+					out[idx] = bitmap{left: r.Left, top: r.Top, w: r.Width, h: r.Height, pix: r.Pixels, color: r.Color}
+				}
+			}
+			continue
+		}
+		for j, r := range replies {
+			if r.Width > 0 && r.Height > 0 {
+				out[g.indices[j]] = bitmap{left: r.Left, top: r.Top, w: r.Width, h: r.Height, pix: r.Pixels, color: r.Color}
+			}
+		}
+	}
+	return out
 }
 
 // textParams leaves coverage as Skia drew it, without subpixel

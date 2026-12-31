@@ -1320,6 +1320,8 @@ object HostImpl : HostCalls {
     override fun measureTextRun(c: MeasureTextRunCall): MeasureTextRunReply = Text.measureRun(c)
     override fun drawText(c: DrawTextCall): DrawTextReply = Text.draw(c)
     override fun registerFont(c: RegisterFontCall): RegisterFontReply = Text.register(c)
+    override fun textAdvancesBatch(c: TextAdvancesBatchCall): TextAdvancesBatchReply = Text.advancesBatch(c)
+    override fun drawTextBatch(c: DrawTextBatchCall): DrawTextBatchReply = Text.drawBatch(c)
 }
 
 /** 0xRRGGBBAA, as Go writes colors, to Android's 0xAARRGGBB. */

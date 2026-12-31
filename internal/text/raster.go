@@ -545,6 +545,22 @@ func (s *System) glyph(f *Font, id uint32, scale, x float32, shade Shade, opaque
 	return g
 }
 
+// batchGlyphEngine is an optional engine that rasterizes multiple missing
+// glyphs in one host round-trip.
+type batchGlyphEngine interface {
+	glyphBatch(reqs []glyphBatchReq) []bitmap
+}
+
+type glyphBatchReq struct {
+	font     *Font
+	id       uint32
+	scale    float32
+	dx       float32
+	shade    Shade
+	subpixel bool
+	hint     bool
+}
+
 // AppendGlyphs appends the scene glyphs of a layout's visible lines under
 // a single lock acquisition, avoiding per-glyph mutex and map overhead.
 func (s *System) AppendGlyphs(dst []scene.Glyph, l *Layout, x, y, scale, dx, dy, clipY0, clipY1 float32, shade Shade, opaque, hint bool, gc scene.Color, gw uint16) ([]scene.Glyph, int) {
@@ -555,6 +571,9 @@ func (s *System) AppendGlyphs(dst []scene.Glyph, l *Layout, x, y, scale, dx, dy,
 	useHint := !unhint
 	subpixel := opaque && s.subpixel
 	scaleKey := uint32(scale*256 + 0.5)
+	if be, ok := eng.(batchGlyphEngine); ok {
+		s.prefetchBatch(be, l, x, y, scale, dx, dy, clipY0, clipY1, shade, subpixel, useHint, scaleKey)
+	}
 	if s.glyphFast == nil {
 		s.glyphFast = new([256]glyphFastEntry)
 	}
@@ -696,6 +715,77 @@ func (s *System) clearRetryGlyphs() {
 	s.retryBytes = 0
 }
 
+func (s *System) prefetchBatch(be batchGlyphEngine, l *Layout, x, y, scale, dx, dy, clipY0, clipY1 float32, shade Shade, subpixel, hint bool, scaleKey uint32) {
+	var seen map[glyphKey]struct{}
+	var keys []glyphKey
+	var reqs []glyphBatchReq
+	for li := range l.Lines {
+		line := &l.Lines[li]
+		if y+line.Y > clipY1 || y+line.Y+line.Height < clipY0 {
+			continue
+		}
+		for i := range line.Glyphs {
+			g := &line.Glyphs[i]
+			if g.Object || g.Font == nil {
+				continue
+			}
+			f := g.Font
+			pen := (x+g.X)*scale + dx
+			fshade := f.shadeFor(shade)
+			q, n, _ := s.placeScaled(f, scaleKey, scale, subpixel, pen)
+			key := glyphKey{font: f, id: g.ID, scale: scaleKey, subX: uint8(q), shade: fshade, subpixel: subpixel, unhinted: !hint}
+			if _, ok := s.glyphs[key]; ok {
+				continue
+			}
+			if _, out := s.outGlyphs[key]; out {
+				continue
+			}
+			if s.rooms != 0 {
+				if _, cached := s.retryGlyphs[key]; cached {
+					continue
+				}
+			}
+			if seen == nil {
+				seen = map[glyphKey]struct{}{}
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+			reqs = append(reqs, glyphBatchReq{
+				font:     f,
+				id:       g.ID,
+				scale:    scale,
+				dx:       float32(q) / float32(n),
+				shade:    fshade,
+				subpixel: subpixel,
+				hint:     hint,
+			})
+		}
+	}
+	if len(reqs) < 2 {
+		return
+	}
+	bms := be.glyphBatch(reqs)
+	if len(bms) != len(keys) {
+		return
+	}
+	for i, b := range bms {
+		key := keys[i]
+		failed := s.failed
+		gi := s.packGlyphBitmap(key, b, false)
+		if s.failed == failed {
+			s.glyphs[key] = s.newEntry(gi)
+		} else {
+			if s.outGlyphs == nil {
+				s.outGlyphs = map[glyphKey]struct{}{}
+			}
+			s.outGlyphs[key] = struct{}{}
+		}
+	}
+}
+
 func (s *System) rasterize(key glyphKey, scale, dx float32, hint bool) GlyphImage {
 	var b bitmap
 	var cached bool
@@ -705,6 +795,10 @@ func (s *System) rasterize(key glyphKey, scale, dx float32, hint bool) GlyphImag
 	if !cached {
 		b = s.engineGlyph(key.font, key.id, scale, dx, key.shade, key.subpixel, hint)
 	}
+	return s.packGlyphBitmap(key, b, cached)
+}
+
+func (s *System) packGlyphBitmap(key glyphKey, b bitmap, cached bool) GlyphImage {
 	if b.w <= 0 || b.h <= 0 || b.w > 2048 || b.h > 2048 {
 		return GlyphImage{}
 	}

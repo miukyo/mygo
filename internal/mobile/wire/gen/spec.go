@@ -227,6 +227,13 @@ var calls = []msg{
 		args: []field{f("Req", "int"), f("Store", "int"), f("Types", "int")}},
 
 	{name: "ClipboardHolds", doc: "what the clipboard holds, without reading it: a read has iOS ask the user, and Android tell them", wait: true, reply: []field{f("Text", "bool"), f("Image", "bool")}},
+	{name: "TextAdvancesBatch", doc: "the advances of each UTF-16 unit for every string in Texts, concatenated in Advances with each string's advance count packed as uvarints in Counts", wait: true,
+		args: []field{f("Family", "string"), f("Size", "float"), f("Weight", "int"), f("Italic", "bool"), f("NoKern", "bool"),
+			f("Texts", "strings"), f("RTL", "bool")},
+		reply: []field{f("Advances", "floats"), f("Counts", "bytes")}},
+	{name: "DrawTextBatch", doc: "draws a batch of glyphs packed in Items (uvarint count, then string text, float dx, int start, int end, bool rtl) and returns packed replies in Glyphs (uvarint count, then int left, int top, int width, int height, bool color, bytes pixels)", wait: true,
+		args:  []field{f("Family", "string"), f("Size", "float"), f("Weight", "int"), f("Italic", "bool"), f("Scale", "float"), f("Items", "bytes")},
+		reply: []field{f("Glyphs", "bytes")}},
 }
 
 // events go from the host to Go.

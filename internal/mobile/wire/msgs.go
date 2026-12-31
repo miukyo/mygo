@@ -111,6 +111,8 @@ const (
 	CallDeleteCookie             = 105
 	CallClearSiteData            = 106
 	CallClipboardHolds           = 107
+	CallTextAdvancesBatch        = 108
+	CallDrawTextBatch            = 109
 )
 
 // Numbers of events.
@@ -2260,6 +2262,72 @@ type ClipboardHoldsReply struct {
 func (m *ClipboardHoldsReply) Decode(r *Reader) {
 	m.Text = r.Bool()
 	m.Image = r.Bool()
+}
+
+// TextAdvancesBatch is the advances of each UTF-16 unit for every string in Texts, concatenated in Advances with each string's advance count packed as uvarints in Counts.
+type TextAdvancesBatch struct {
+	Family string
+	Size   float64
+	Weight int
+	Italic bool
+	NoKern bool
+	Texts  []string
+	RTL    bool
+}
+
+func (m *TextAdvancesBatch) Encode(w *Writer) {
+	w.Uvarint(CallTextAdvancesBatch)
+	w.String(m.Family)
+	w.Float(m.Size)
+	w.Int(m.Weight)
+	w.Bool(m.Italic)
+	w.Bool(m.NoKern)
+	w.Strings(m.Texts)
+	w.Bool(m.RTL)
+}
+
+// Wait reports whether the caller waits for the host to run it.
+func (*TextAdvancesBatch) Wait() bool { return true }
+
+type TextAdvancesBatchReply struct {
+	Advances []float64
+	Counts   []byte
+}
+
+func (m *TextAdvancesBatchReply) Decode(r *Reader) {
+	m.Advances = r.Floats()
+	m.Counts = r.Bytes()
+}
+
+// DrawTextBatch is draws a batch of glyphs packed in Items (uvarint count, then string text, float dx, int start, int end, bool rtl) and returns packed replies in Glyphs (uvarint count, then int left, int top, int width, int height, bool color, bytes pixels).
+type DrawTextBatch struct {
+	Family string
+	Size   float64
+	Weight int
+	Italic bool
+	Scale  float64
+	Items  []byte
+}
+
+func (m *DrawTextBatch) Encode(w *Writer) {
+	w.Uvarint(CallDrawTextBatch)
+	w.String(m.Family)
+	w.Float(m.Size)
+	w.Int(m.Weight)
+	w.Bool(m.Italic)
+	w.Float(m.Scale)
+	w.Bytes(m.Items)
+}
+
+// Wait reports whether the caller waits for the host to run it.
+func (*DrawTextBatch) Wait() bool { return true }
+
+type DrawTextBatchReply struct {
+	Glyphs []byte
+}
+
+func (m *DrawTextBatchReply) Decode(r *Reader) {
+	m.Glyphs = r.Bytes()
 }
 
 // ReadyEvent is the app finished launching.

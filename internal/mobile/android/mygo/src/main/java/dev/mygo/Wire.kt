@@ -1590,6 +1590,62 @@ class ClipboardHoldsReply(
     }
 }
 
+class TextAdvancesBatchCall(
+    @JvmField var family: String = "",
+    @JvmField var size: Double = 0.0,
+    @JvmField var weight: Long = 0L,
+    @JvmField var italic: Boolean = false,
+    @JvmField var noKern: Boolean = false,
+    @JvmField var texts: List<String> = emptyList(),
+    @JvmField var rtl: Boolean = false,
+) {
+    constructor(r: WireReader) : this() {
+        family = r.string()
+        size = r.float()
+        weight = r.int()
+        italic = r.bool()
+        noKern = r.bool()
+        texts = r.strings()
+        rtl = r.bool()
+    }
+}
+
+class TextAdvancesBatchReply(
+    @JvmField var advances: DoubleArray = DoubleArray(0),
+    @JvmField var counts: ByteArray = ByteArray(0),
+) {
+    fun encode(w: WireWriter) {
+        w.floats(advances)
+        w.bytes(counts)
+    }
+}
+
+class DrawTextBatchCall(
+    @JvmField var family: String = "",
+    @JvmField var size: Double = 0.0,
+    @JvmField var weight: Long = 0L,
+    @JvmField var italic: Boolean = false,
+    @JvmField var scale: Double = 0.0,
+    @JvmField var items: ByteArray = ByteArray(0),
+) {
+    constructor(r: WireReader) : this() {
+        family = r.string()
+        size = r.float()
+        weight = r.int()
+        italic = r.bool()
+        scale = r.float()
+        items = r.bytes()
+    }
+}
+
+class DrawTextBatchReply(
+    @JvmField var glyphs: ByteArray = ByteArray(0),
+) {
+    fun encode(w: WireWriter) {
+        w.bytes(glyphs)
+    }
+}
+
 /** The calls Go makes of the host, on the UI thread. */
 interface HostCalls {
     /** the app's bundle and the system's settings, asked once at start */
@@ -1770,6 +1826,10 @@ interface HostCalls {
     fun clearSiteData(c: ClearSiteDataCall)
     /** what the clipboard holds, without reading it: a read has iOS ask the user, and Android tell them */
     fun clipboardHolds(): ClipboardHoldsReply
+    /** the advances of each UTF-16 unit for every string in Texts, concatenated in Advances with each string's advance count packed as uvarints in Counts */
+    fun textAdvancesBatch(c: TextAdvancesBatchCall): TextAdvancesBatchReply
+    /** draws a batch of glyphs packed in Items (uvarint count, then string text, float dx, int start, int end, bool rtl) and returns packed replies in Glyphs (uvarint count, then int left, int top, int width, int height, bool color, bytes pixels) */
+    fun drawTextBatch(c: DrawTextBatchCall): DrawTextBatchReply
 }
 
 /** Runs a call on h and encodes its reply, null for a call not waited for. */
@@ -1884,6 +1944,8 @@ fun dispatchCall(h: HostCalls, buf: ByteArray): ByteArray? {
         105 -> h.deleteCookie(DeleteCookieCall(r))
         106 -> h.clearSiteData(ClearSiteDataCall(r))
         107 -> { h.clipboardHolds().encode(w); return w.toByteArray() }
+        108 -> { h.textAdvancesBatch(TextAdvancesBatchCall(r)).encode(w); return w.toByteArray() }
+        109 -> { h.drawTextBatch(DrawTextBatchCall(r)).encode(w); return w.toByteArray() }
     }
     return null
 }

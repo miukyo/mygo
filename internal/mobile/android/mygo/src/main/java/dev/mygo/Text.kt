@@ -37,21 +37,38 @@ object Text {
     private var bitmap: Bitmap? = null
     private var canvas: Canvas? = null
     private var pixelBuf: ByteBuffer? = null
+    private var advScratch = FloatArray(0)
+    private var lastTypeface: Typeface? = null
+    private var lastSize = -1f
+    private var lastFeatures: String? = null
+    private var lastColor = 0
 
     // The largest width and height the reused bitmap grows to: a larger
     // run draws into a bitmap of its own, let go of at once, so that one
     // large glyph does not keep megabytes for the app's life.
     private const val MAX_SCRATCH = 256
 
-    /** Lets go of the scratch bitmap and the typefaces looked up, which
-     * the next text makes again, as the system runs short of memory. */
+    /** Releases the reusable scratch bitmap and pixel buffer while keeping
+     * resolved Typeface references warm across backgrounding. */
     @Synchronized
-    fun trim() {
+    fun trimScratch() {
         bitmap?.recycle()
         bitmap = null
         canvas = null
         pixelBuf = null
+        advScratch = FloatArray(0)
+    }
+
+    /** Lets go of the scratch bitmap and the typefaces looked up, which
+     * the next text makes again, as the system runs short of memory. */
+    @Synchronized
+    fun trim() {
+        trimScratch()
         faces.clear()
+        lastTypeface = null
+        lastSize = -1f
+        lastFeatures = null
+        lastColor = 0
     }
 
     private val systemMono: Typeface by lazy {
@@ -140,8 +157,16 @@ object Text {
         if (Build.VERSION.SDK_INT >= 28) t.weight else if (t.isBold) 700 else 400
 
     private fun set(family: String, size: Double, weight: Long, italic: Boolean, noKern: Boolean = false, run: Boolean = false): Paint {
-        paint.typeface = typeface(family, weight, italic)
-        paint.textSize = size.toFloat()
+        val tf = typeface(family, weight, italic)
+        if (tf !== lastTypeface) {
+            paint.typeface = tf
+            lastTypeface = tf
+        }
+        val sz = size.toFloat()
+        if (sz != lastSize) {
+            paint.textSize = sz
+            lastSize = sz
+        }
         // Go draws clusters alone, which ligatures would join: "fl" would
         // take the advance of both, and draw as an f before a gap. A run,
         // a word whose letters join laid out within the word, keeps them,
@@ -153,8 +178,14 @@ object Text {
             noKern -> "'liga' 0, 'clig' 0, 'kern' 0"
             else -> "'liga' 0, 'clig' 0"
         }
-        if (paint.fontFeatureSettings.orEmpty() != f) paint.fontFeatureSettings = f
-        paint.color = Color.WHITE
+        if (f != lastFeatures) {
+            paint.fontFeatureSettings = f
+            lastFeatures = f
+        }
+        if (lastColor != Color.WHITE) {
+            paint.color = Color.WHITE
+            lastColor = Color.WHITE
+        }
         return paint
     }
 
@@ -213,54 +244,119 @@ object Text {
     @Synchronized
     fun advances(c: TextAdvancesCall): TextAdvancesReply {
         val p = set(c.family, c.size, c.weight, c.italic, c.noKern)
-        val chars = c.text.toCharArray()
-        val out = FloatArray(chars.size)
+        val n = measureAdvances(p, c.text, c.rtl)
+        val r = TextAdvancesReply()
+        r.advances = DoubleArray(n) { advScratch[it].toDouble() }
+        return r
+    }
+
+    private fun measureAdvances(p: Paint, text: String, rtl: Boolean): Int {
+        val n = text.length
+        if (n == 0) return 0
+        if (advScratch.size < n) {
+            advScratch = FloatArray(maxOf(n, advScratch.size * 2, 64))
+        }
+        val chars = text.toCharArray()
+        val out = advScratch
         if (Build.VERSION.SDK_INT >= 29) {
-            p.getTextRunAdvances(chars, 0, chars.size, 0, chars.size, c.rtl, out, 0)
+            p.getTextRunAdvances(chars, 0, n, 0, n, rtl, out, 0)
         } else {
             // Before Android 10 only the pen at each offset of the run is
             // public: the advances are their differences, which sum to the
             // same pens at the clusters' bounds.
             var pen = 0f
-            for (i in chars.indices) {
-                val next = p.getRunAdvance(chars, 0, chars.size, 0, chars.size, c.rtl, i + 1)
+            for (i in 0 until n) {
+                val next = p.getRunAdvance(chars, 0, n, 0, n, rtl, i + 1)
                 out[i] = next - pen
                 pen = next
             }
         }
-        val r = TextAdvancesReply()
-        r.advances = DoubleArray(out.size) { out[it].toDouble() }
-        return r
+        return n
+    }
+
+    @Synchronized
+    fun advancesBatch(c: TextAdvancesBatchCall): TextAdvancesBatchReply {
+        val p = set(c.family, c.size, c.weight, c.italic, c.noKern)
+        val counts = WireWriter()
+        var total = 0
+        for (text in c.texts) total += text.length
+        val flat = DoubleArray(total)
+        var pos = 0
+        for (text in c.texts) {
+            val n = measureAdvances(p, text, c.rtl)
+            counts.uvarint(n.toLong())
+            for (i in 0 until n) flat[pos++] = advScratch[i].toDouble()
+        }
+        return TextAdvancesBatchReply(advances = flat, counts = counts.toByteArray())
+    }
+
+    private fun isBlankRange(s: String, start: Int, end: Int): Boolean {
+        for (i in start until end) {
+            if (!s[i].isWhitespace()) return false
+        }
+        return true
     }
 
     @Synchronized
     fun draw(c: DrawTextCall): DrawTextReply {
-        val r = DrawTextReply()
-        val t = c.text
-        // A run: units [start, end) of the text, laid out within the whole.
         val run = c.end > 0
-        val start = if (run) c.start.toInt().coerceIn(0, t.length) else 0
-        val end = if (run) c.end.toInt().coerceIn(start, t.length) else t.length
-        if (t.substring(start, end).isBlank()) return r
+        val p = set(c.family, c.size, c.weight, c.italic, run = run)
+        return drawGlyph(p, c.text, c.scale, c.dx, c.start.toInt(), c.end.toInt(), run, c.rtl)
+    }
+
+    @Synchronized
+    fun drawBatch(c: DrawTextBatchCall): DrawTextBatchReply {
+        val reader = WireReader(c.items)
+        val count = reader.uvarint().toInt().coerceAtLeast(0)
+        val out = WireWriter()
+        out.uvarint(count.toLong())
+        var p: Paint? = null
+        var lastRun = false
+        for (i in 0 until count) {
+            val t = reader.string()
+            val dx = reader.float()
+            val start = reader.int().toInt()
+            val end = reader.int().toInt()
+            val rtl = reader.bool()
+            val run = end > 0
+            if (p == null || run != lastRun) {
+                p = set(c.family, c.size, c.weight, c.italic, run = run)
+                lastRun = run
+            }
+            val g = drawGlyph(p, t, c.scale, dx, start, end, run, rtl)
+            out.int(g.left)
+            out.int(g.top)
+            out.int(g.width)
+            out.int(g.height)
+            out.bool(g.color)
+            out.bytes(g.pixels)
+        }
+        return DrawTextBatchReply(glyphs = out.toByteArray())
+    }
+
+    private fun drawGlyph(p: Paint, t: String, s: Double, dx: Double, rawStart: Int, rawEnd: Int, run: Boolean, rtl: Boolean): DrawTextReply {
+        val r = DrawTextReply()
+        // A run: units [start, end) of the text, laid out within the whole.
+        val start = if (run) rawStart.coerceIn(0, t.length) else 0
+        val end = if (run) rawEnd.coerceIn(start, t.length) else t.length
+        if (isBlankRange(t, start, end)) return r
         // The font at the size text was measured at, the canvas scaled, as
         // the measurements were made.
-        val p = set(c.family, c.size, c.weight, c.italic, run = run)
         p.getTextBounds(t, 0, t.length, bounds)
         if (run) {
             // The run draws from the pen at its left, where the whole
             // draws from its own: the whole's ink, moved there, and the
             // run's advance, hold the run's ink.
             val n = t.length
-            val whole = p.getRunAdvance(t, 0, n, 0, n, c.rtl, n)
-            val at = if (c.rtl) whole - p.getRunAdvance(t, 0, n, 0, n, true, end) else p.getRunAdvance(t, 0, n, 0, n, false, start)
-            val adv = p.getRunAdvance(t, start, end, 0, n, c.rtl, end)
+            val whole = p.getRunAdvance(t, 0, n, 0, n, rtl, n)
+            val at = if (rtl) whole - p.getRunAdvance(t, 0, n, 0, n, true, end) else p.getRunAdvance(t, 0, n, 0, n, false, start)
+            val adv = p.getRunAdvance(t, start, end, 0, n, rtl, end)
             bounds.left = minOf(floor(bounds.left - at).toInt(), 0)
             bounds.right = maxOf(ceil(bounds.right - at).toInt(), ceil(adv).toInt())
         }
-        val s = c.scale
         val pad = 2
-        var left = floor(bounds.left * s + c.dx).toInt() - pad
-        val right = ceil(bounds.right * s + c.dx).toInt() + pad
+        var left = floor(bounds.left * s + dx).toInt() - pad
+        val right = ceil(bounds.right * s + dx).toInt() + pad
         val top = floor(bounds.top * s).toInt() - pad
         val bottom = ceil(bounds.bottom * s).toInt() + pad
         var w = right - left
@@ -293,9 +389,9 @@ object Text {
             cv.save()
             cv.clipRect(0, 0, w, h)
             cv.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-            cv.translate((c.dx - left).toFloat(), (-top).toFloat())
+            cv.translate((dx - left).toFloat(), (-top).toFloat())
             cv.scale(s.toFloat(), s.toFloat())
-            if (run) cv.drawTextRun(t, start, end, 0, t.length, 0f, 0f, c.rtl, p) else cv.drawText(t, 0f, 0f, p)
+            if (run) cv.drawTextRun(t, start, end, 0, t.length, 0f, 0f, rtl, p) else cv.drawText(t, 0f, 0f, p)
             cv.restore()
             buf.clear()
             bm.copyPixelsToBuffer(buf)
@@ -340,7 +436,16 @@ object Text {
             r.pixels = if (color) {
                 ByteArray(w * h * 4).also { out -> for (y in 0 until h) System.arraycopy(px, y * stride + x0 * 4, out, y * w * 4, w * 4) }
             } else {
-                ByteArray(w * h) { k -> px[(k / w) * stride + (x0 + k % w) * 4 + 3] }
+                val out = ByteArray(w * h)
+                var dst = 0
+                for (y in 0 until h) {
+                    var src = y * stride + x0 * 4 + 3
+                    for (x in 0 until w) {
+                        out[dst++] = px[src]
+                        src += 4
+                    }
+                }
+                out
             }
             return r
         } finally {
@@ -359,6 +464,7 @@ object Text {
             val family = c.family.ifEmpty { "font${registered.size + 1}" }
             registered.getOrPut(family) { ArrayList() }.add(face)
             faces.clear()
+            lastTypeface = null
             r.family = family
         } catch (e: Exception) {
             r.error = "mygo: ${e.message}"

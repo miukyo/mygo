@@ -1574,6 +1574,62 @@ public struct ClipboardHoldsReply {
     }
 }
 
+public struct TextAdvancesBatchCall {
+    public var family: String = ""
+    public var size: Double = 0
+    public var weight: Int = 0
+    public var italic: Bool = false
+    public var noKern: Bool = false
+    public var texts: [String] = []
+    public var rtl: Bool = false
+    public init() {}
+    init(_ r: inout WireReader) {
+        family = r.string()
+        size = r.float()
+        weight = r.int()
+        italic = r.bool()
+        noKern = r.bool()
+        texts = r.strings()
+        rtl = r.bool()
+    }
+}
+
+public struct TextAdvancesBatchReply {
+    public var advances: [Double] = []
+    public var counts: [UInt8] = []
+    public init() {}
+    func encode(_ w: inout WireWriter) {
+        w.floats(advances)
+        w.bytes(counts)
+    }
+}
+
+public struct DrawTextBatchCall {
+    public var family: String = ""
+    public var size: Double = 0
+    public var weight: Int = 0
+    public var italic: Bool = false
+    public var scale: Double = 0
+    public var items: [UInt8] = []
+    public init() {}
+    init(_ r: inout WireReader) {
+        family = r.string()
+        size = r.float()
+        weight = r.int()
+        italic = r.bool()
+        scale = r.float()
+        items = r.bytes()
+    }
+}
+
+public struct DrawTextBatchReply {
+    public var glyphs: [UInt8] = []
+    public init() {}
+    func encode(_ w: inout WireWriter) {
+        w.bytes(glyphs)
+    }
+}
+
 /// The calls Go makes of the host, on the main thread.
 public protocol HostCalls: AnyObject {
     /// the app's bundle and the system's settings, asked once at start
@@ -1754,6 +1810,10 @@ public protocol HostCalls: AnyObject {
     func clearSiteData(_ c: ClearSiteDataCall)
     /// what the clipboard holds, without reading it: a read has iOS ask the user, and Android tell them
     func clipboardHolds() -> ClipboardHoldsReply
+    /// the advances of each UTF-16 unit for every string in Texts, concatenated in Advances with each string's advance count packed as uvarints in Counts
+    func textAdvancesBatch(_ c: TextAdvancesBatchCall) -> TextAdvancesBatchReply
+    /// draws a batch of glyphs packed in Items (uvarint count, then string text, float dx, int start, int end, bool rtl) and returns packed replies in Glyphs (uvarint count, then int left, int top, int width, int height, bool color, bytes pixels)
+    func drawTextBatch(_ c: DrawTextBatchCall) -> DrawTextBatchReply
 }
 
 /// Runs a call on h and encodes its reply, nil for a call not waited for.
@@ -2081,6 +2141,12 @@ public func dispatchCall(_ h: HostCalls, _ buf: UnsafeRawBufferPointer) -> [UInt
         return nil
     case 107:
         h.clipboardHolds().encode(&w)
+        return w.buf
+    case 108:
+        h.textAdvancesBatch(TextAdvancesBatchCall(&r)).encode(&w)
+        return w.buf
+    case 109:
+        h.drawTextBatch(DrawTextBatchCall(&r)).encode(&w)
         return w.buf
     default:
         return nil
