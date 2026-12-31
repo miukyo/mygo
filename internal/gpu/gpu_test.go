@@ -1722,3 +1722,45 @@ func TestShapeGlyphsTakeNoTextCorrection(t *testing.T) {
 		t.Errorf("the shape's correction is %v %v, want none", in.Radii, in.Inner)
 	}
 }
+
+func TestGeneralClassesRoutesGlyphsToGeneral(t *testing.T) {
+	red := scene.Color{R: 255, A: 255}
+	mask := scene.NewAtlas(1, 64, 32)
+	colorAtlas := scene.NewAtlas(4, 64, 32)
+	s := &scene.Scene{
+		Width:      300,
+		Height:     120,
+		MaskAtlas:  mask,
+		ColorAtlas: colorAtlas,
+		Glyphs: []scene.Glyph{
+			{X: 10, Y: 20, W: 8, H: 9, U: 0, V: 0, UW: 8, VH: 9, Color: red},
+			{X: 30, Y: 20, W: 8, H: 9, U: 10, V: 0, UW: 8, VH: 9, Color: red, Subpixel: true},
+			{X: 50, Y: 20, W: 8, H: 9, U: 20, V: 0, UW: 8, VH: 9, Color: red, Colored: true},
+		},
+		Ops: []scene.Op{
+			{Kind: scene.OpFill, Rect: scene.Rect{X: 0, Y: 0, W: 20, H: 20}, Color: red},
+			{Kind: scene.OpGlyphs, Start: 0, End: 1},
+			{Kind: scene.OpGlyphs, Start: 1, End: 2},
+			{Kind: scene.OpGlyphs, Start: 2, End: 3},
+		},
+	}
+	b := Builder{Classes: true, NoJoin: true, GeneralClasses: 1<<ClassGlyph | 1<<ClassSubpixel}
+	defer b.Release()
+	b.Build(s, func(*scene.Image) uintptr { return 1 })
+	want := []struct {
+		class Class
+		count int
+	}{
+		{ClassPlain, 1},
+		{ClassGeneral, 2}, // mask and subpixel glyphs merge into one general batch
+		{ClassImage, 1},
+	}
+	if len(b.Batches) != len(want) {
+		t.Fatalf("got %d batches: %+v", len(b.Batches), b.Batches)
+	}
+	for i, w := range want {
+		if b.Batches[i].Class != w.class || b.Batches[i].Count != w.count {
+			t.Errorf("batch %d: got class=%d count=%d, want class=%d count=%d", i, b.Batches[i].Class, b.Batches[i].Count, w.class, w.count)
+		}
+	}
+}

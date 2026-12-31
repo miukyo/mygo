@@ -12,6 +12,7 @@ const (
 	glProgramBinaryLength      = 0x8741
 	glNumProgramBinaryFormats  = 0x87FE
 	glProgramBinaryRetrievable = 0x8257
+	glActiveUniforms           = 0x8B86
 )
 
 func initProgramCache(r *Renderer) {
@@ -47,7 +48,11 @@ func linkProgramCached(r *Renderer, vertex, fragment string) (uint32, error) {
 			glProgramBinary(prog, bin.format, unsafe.Pointer(&bin.data[0]), int32(len(bin.data)))
 			var linked int32
 			glGetProgramiv(prog, glLinkStatus, &linked)
+			var activeUniforms int32
 			if linked != 0 {
+				glGetProgramiv(prog, glActiveUniforms, &activeUniforms)
+			}
+			if linked != 0 && activeUniforms > 0 {
 				return prog, nil
 			}
 			drainGLErrors()

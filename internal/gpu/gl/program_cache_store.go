@@ -10,6 +10,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/egoist/mygo/internal/gpu"
 )
 
 const (
@@ -239,4 +241,14 @@ func (c *programDiskCache) prune(maxFiles int, maxBytes int64) {
 			total -= f.size
 		}
 	}
+}
+
+// defaultGeneralClassesFor returns the bitmask of batch classes routed to the
+// general shader (shader.glsl) on goos. On Android GLES3, specialized glyph
+// class programs can silently drop mask glyphs on some drivers/GPUs.
+func defaultGeneralClassesFor(goos string) uint32 {
+	if goos == "android" {
+		return 1<<gpu.ClassGlyph | 1<<gpu.ClassSubpixel
+	}
+	return 0
 }

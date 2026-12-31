@@ -369,8 +369,10 @@ object Text {
         if (reuse) {
             var b = bitmap
             if (b == null || b.width < w || b.height < h) {
+                val prevW = b?.width ?: 0
+                val prevH = b?.height ?: 0
                 b?.recycle()
-                b = Bitmap.createBitmap(maxOf(w, b?.width ?: 0, 64), maxOf(h, b?.height ?: 0, 64), Bitmap.Config.ARGB_8888)
+                b = Bitmap.createBitmap(maxOf(w, prevW, 64), maxOf(h, prevH, 64), Bitmap.Config.ARGB_8888)
                 bitmap = b
                 canvas = Canvas(b)
                 if (pixelBuf == null || pixelBuf!!.capacity() < b.byteCount) {

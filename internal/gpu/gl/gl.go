@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 	"unsafe"
@@ -283,6 +284,7 @@ func New() (*Renderer, error) {
 		noPartial: noPartial || os.Getenv("MYGO_PARTIAL") == "0",
 	}
 	r.b.Classes, r.b.Opaque = true, true
+	r.b.GeneralClasses = defaultGeneralClassesFor(runtime.GOOS)
 	// Quads reach a pixel out of their shapes, glyphs half a pixel more, as
 	// they draw at whole pixels.
 	r.diff.Reach = 2
@@ -400,6 +402,7 @@ func (r *Renderer) effectProgram(e *scene.Effect) *effectProgram {
 		}
 		p.flipRows = glGetUniformLocation(p.program, "uShaderFlipRows")
 	}
+	glUseProgram(0)
 	return p
 }
 
@@ -871,6 +874,7 @@ func (r *Renderer) classProgramFor(cl uint32) *classProgram {
 			glUniform1i(l, u.unit)
 		}
 	}
+	glUseProgram(0)
 	r.classes[cl] = p
 	return p
 }
@@ -922,6 +926,7 @@ func (r *Renderer) imageProgram(slot **classProgram, prefix string, withHelpers 
 	if l := glGetUniformLocation(prog, "uClipMask"); l >= 0 {
 		glUniform1i(l, 4)
 	}
+	glUseProgram(0)
 	*slot = p
 	return p
 }
@@ -1136,6 +1141,7 @@ func (r *Renderer) drawCanvas(c *scene.Image) error {
 		}
 	}
 	t.b.Classes, t.b.NoClasses, t.b.Opaque, t.b.NoJoin = r.b.Classes, r.b.NoClasses, r.b.Opaque, r.b.NoJoin
+	t.b.GeneralClasses = r.b.GeneralClasses
 	t.b.ShareMasks(&r.b)
 	err := r.drawScene(cs, &t.b)
 	t.b.ReturnMasks(&r.b)
@@ -1644,6 +1650,7 @@ func softwareRenderer(name string) bool {
 func (r *Renderer) Release() {
 	r.b.Release()
 	r.b.Classes, r.b.Opaque = true, true
+	r.b.GeneralClasses = defaultGeneralClassesFor(runtime.GOOS)
 	if errLoad != nil || currentContext() != r.context {
 		r.forget()
 		return

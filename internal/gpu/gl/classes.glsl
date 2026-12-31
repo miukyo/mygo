@@ -480,10 +480,10 @@ float kindOf() { return float((vFlags >> 2) & 7u); }
 float modeOf() { return float(vFlags >> 5); }
 #endif
 
-uniform sampler2D uClipMask;
 #if GLYPH
 uniform sampler2D uMask;
 #endif
+uniform sampler2D uClipMask;
 #if IMAGE || SUBPIXEL
 uniform sampler2D uColor;
 #endif

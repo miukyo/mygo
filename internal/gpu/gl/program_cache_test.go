@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/internal/gpu"
 )
 
 func TestProgramDiskCacheRoundTripAndKeying(t *testing.T) {
@@ -85,5 +87,17 @@ func TestProgramDiskCachePrune(t *testing.T) {
 	}
 	if _, err := os.Stat(c.path(c.key("v", "e"))); err != nil {
 		t.Fatalf("expected newest entry to remain: %v", err)
+	}
+}
+
+func TestDefaultGeneralClassesFor(t *testing.T) {
+	wantAndroid := uint32(1<<gpu.ClassGlyph | 1<<gpu.ClassSubpixel)
+	if got := defaultGeneralClassesFor("android"); got != wantAndroid {
+		t.Fatalf("android: got %#x, want %#x", got, wantAndroid)
+	}
+	for _, goos := range []string{"linux", "js"} {
+		if got := defaultGeneralClassesFor(goos); got != 0 {
+			t.Fatalf("%s: got %#x, want 0", goos, got)
+		}
 	}
 }
